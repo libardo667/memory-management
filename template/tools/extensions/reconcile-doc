@@ -1,0 +1,217 @@
+#!/usr/bin/env python3
+"""reconcile-doc — OPTIONAL extension. Check a doc's claims against the actual code tree.
+
+The established-repo analog of scan-workitems: a fresh agent trusts an on-entry doc as current
+truth; this surfaces where doc and code disagree. For each CHECKABLE claim the doc makes (a token
+naming a file, directory, command/script, function/symbol, or flag) it verifies against the tree
+and emits FACTS:
+
+    claim | doc_location | type | verified | evidence
+
+CONSERVATIVE, like scan-workitems: it NEVER asserts "superseded" and NEVER rewrites the doc. A
+mismatch is "doc says X, code shows no X → human ruling," nothing more. It also refuses to guess on
+things it can't actually check (prose, generic commands): those are marked not-checkable and dropped,
+so it never cries wolf. Staleness is inferred ONLY from a concrete claim↔code mismatch — never tone.
+
+PROJECT_ROOT comes from config.sh (or arg 2). Usage: tools/extensions/reconcile-doc <DOC> [PROJECT_ROOT]
+"""
+import json
+import os
+import re
+import subprocess
+import sys
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+ROOT = os.path.dirname(os.path.dirname(HERE))
+EXCLUDES = (".git", "node_modules", ".venv", "venv", "dist", "build", "_archive", ".ruff_cache", ".pytest_cache", "__pycache__")
+CODE_EXT = ("py", "js", "ts", "mjs", "cjs", "sh", "rb", "go", "rs", "java", "html", "css", "json", "yaml", "yml", "toml", "md", "txt")
+EXT_RE = re.compile(r"\.(" + "|".join(CODE_EXT) + r")$", re.I)
+RUNNERS = ("npm", "yarn", "pnpm", "node", "python", "python3", "bash", "sh", "make", "git", "./")
+KNOWN_NONFILE = {"node.js", "react.js", "vue.js", "next.js", "d3.js", "three.js", "express.js"}
+IDENTISH = re.compile(r"^[a-z]+(?:_[a-z0-9]+)+$|^[a-z]+[A-Z][\w]*$|^[A-Za-z_]\w*\(\)$")
+FLAGISH = re.compile(r"^--?[\w][\w-]*$")
+
+
+def load_cfg(key):
+    p = os.path.join(ROOT, "config.sh")
+    if os.path.isfile(p):
+        for ln in open(p, encoding="utf-8", errors="ignore"):
+            m = re.match(rf"\s*{key}=(.*)", ln)
+            if m:
+                v = m.group(1).strip()
+                if len(v) >= 2 and v[0] in "\"'" and v[-1] == v[0]:
+                    v = v[1:-1]
+                return v
+    return ""
+
+
+def index_tree(root):
+    files, dirs, bases = set(), set(), {}
+    for dp, ds, fs in os.walk(root):
+        ds[:] = [d for d in ds if d not in EXCLUDES]
+        rd = os.path.relpath(dp, root)
+        if rd != ".":
+            dirs.add(rd)
+        for f in fs:
+            rel = os.path.relpath(os.path.join(dp, f), root)
+            files.add(rel)
+            bases.setdefault(f, []).append(rel)
+    return files, dirs, bases
+
+
+def load_scripts(root):
+    p = os.path.join(root, "package.json")
+    if os.path.isfile(p):
+        try:
+            return set(json.load(open(p, encoding="utf-8")).get("scripts", {}).keys())
+        except (ValueError, OSError):
+            pass
+    return set()
+
+
+def load_make_targets(root):
+    p = os.path.join(root, "Makefile")
+    t = set()
+    if os.path.isfile(p):
+        for ln in open(p, encoding="utf-8", errors="ignore"):
+            m = re.match(r"^([A-Za-z0-9_.-]+):", ln)
+            if m:
+                t.add(m.group(1))
+    return t
+
+
+def grep_token(root, token):
+    try:
+        out = subprocess.run(["grep", "-rIlF", *[f"--exclude-dir={e}" for e in EXCLUDES], "--", token, root],
+                             capture_output=True, text=True, timeout=30)
+    except (subprocess.SubprocessError, OSError):
+        return None
+    for line in out.stdout.splitlines():
+        if line.strip():
+            return os.path.relpath(line.strip(), root)
+    return None
+
+
+def main(argv):
+    if not argv:
+        print("usage: reconcile-doc <DOC> [PROJECT_ROOT]", file=sys.stderr)
+        return 2
+    doc = argv[0]
+    proj = argv[1] if len(argv) > 1 else load_cfg("PROJECT_ROOT")
+    if not os.path.isfile(doc):
+        print(f"doc not found: {doc}", file=sys.stderr); return 2
+    if not proj or not os.path.isdir(proj):
+        print(f"PROJECT_ROOT not set/found ({proj!r}); pass it as arg 2 or set it in config.sh.", file=sys.stderr); return 2
+
+    files, dirs, bases = index_tree(proj)
+    scripts = load_scripts(proj)
+    make_targets = load_make_targets(proj)
+    has_pkg = os.path.isfile(os.path.join(proj, "package.json"))
+
+    def verify(typ, target):
+        t = target.strip().strip("`").lstrip("./").rstrip("/")
+        if typ == "dir":
+            return ("yes", t) if (t in dirs or os.path.isdir(os.path.join(proj, t))) else ("NO → ruling", "")
+        if typ in ("file", "path"):
+            if t in files:
+                return "yes", t
+            if os.path.basename(t) in bases:
+                return "yes(basename)", bases[os.path.basename(t)][0]
+            if t in dirs or os.path.isdir(os.path.join(proj, t)):
+                return "yes(dir)", t
+            return "NO → ruling", ""
+        if typ == "npm-script":
+            if not has_pkg:
+                return "— (no package.json)", ""
+            return ("yes", "package.json scripts") if t in scripts else ("NO → ruling", "")
+        if typ == "make-target":
+            return ("yes", "Makefile") if t in make_targets else ("NO → ruling", "")
+        if typ in ("identifier", "flag"):
+            hit = grep_token(proj, t)
+            return ("yes", hit) if hit else ("NO → ruling", "")
+        return "—", ""
+
+    def classify(raw):
+        t = raw.strip().strip("`").strip()
+        if not t or len(t) > 120 or t.lower() in KNOWN_NONFILE:
+            return None, None
+        low = t.lower()
+        # commands
+        first = t.split()[0] if t.split() else ""
+        if first in RUNNERS or t.startswith("./"):
+            parts = t.split()
+            if first in ("npm", "yarn", "pnpm"):
+                rest = [p for p in parts[1:] if p != "run"]
+                return ("npm-script", rest[0]) if rest else (None, None)
+            if first == "make":
+                return ("make-target", parts[1]) if len(parts) > 1 else (None, None)
+            # node/python/bash/sh/./X : check the script file
+            tgt = next((p for p in parts[1:] if "/" in p or EXT_RE.search(p)), parts[-1] if len(parts) > 1 else None)
+            if t.startswith("./"):
+                tgt = parts[0]
+            return ("file", tgt) if tgt and ("/" in tgt or EXT_RE.search(tgt)) else (None, None)
+        # directory claim
+        if t.endswith("/"):
+            return "dir", t
+        # file claim (has a known extension)
+        if EXT_RE.search(t):
+            return "file", t
+        # path with separator that actually resolves (file or dir); else not confidently checkable
+        if "/" in t:
+            tn = t.lstrip("./").rstrip("/")
+            if tn in files or tn in dirs or os.path.isdir(os.path.join(proj, tn)):
+                return "path", t
+            return None, None  # prose like "Setup/install" — don't cry wolf
+        # flags
+        if FLAGISH.match(t):
+            return "flag", t
+        # identifiers (code-shaped, not plain english)
+        if IDENTISH.match(t):
+            return "identifier", t.rstrip("()")
+        return None, None
+
+    with open(doc, encoding="utf-8", errors="ignore") as fh:
+        lines = fh.readlines()
+    seen, rows = set(), []
+    for i, raw in enumerate(lines, 1):
+        cands = re.findall(r"`([^`]+)`", raw)
+        cands += [m.group(0) for m in re.finditer(r"\b[\w.\-]+/[\w.\-/]*|\b[\w.\-]+\.(?:py|js|ts|mjs|sh|json|ya?ml|toml|html|css|md)\b", raw)]
+        for c in cands:
+            typ, target = classify(c)
+            if not typ:
+                continue
+            key = (c.strip(), typ)
+            if key in seen:
+                continue
+            seen.add(key)
+            ver, ev = verify(typ, target if target is not None else c)
+            rows.append((c.strip()[:60], i, typ, ver, ev))
+
+    miss = [r for r in rows if r[3].startswith("NO")]
+    unk = [r for r in rows if r[3].startswith("—")]
+    ok = [r for r in rows if r[3].startswith("yes")]
+    out = os.path.join(ROOT, "indexes", f"reconcile--{os.path.basename(doc)}.md")
+    os.makedirs(os.path.dirname(out), exist_ok=True)
+    with open(out, "w", encoding="utf-8") as fh:
+        fh.write(f"# reconcile-doc — `{doc}` vs `{proj}`\n\n")
+        fh.write("FACTS, not fixes. This READ both and changed nothing. A `NO → ruling` row means the doc\n"
+                 "names something the code doesn't appear to have — a **human rules** whether the doc is\n"
+                 "stale, the claim is aspirational, or the check missed it. Never assume 'superseded'.\n\n")
+        fh.write(f"**Checkable claims:** {len(rows)} · **verified present:** {len(ok)} · "
+                 f"**mismatches → ruling:** {len(miss)} · **unverifiable:** {len(unk)}\n\n")
+        if miss:
+            fh.write("## Mismatches — a human must rule on each\n\n| claim | line | type | evidence |\n|---|---|---|---|\n")
+            for claim, ln, typ, _, _ in miss:
+                fh.write(f"| `{claim}` | {ln} | {typ} | — |\n")
+            fh.write("\n")
+        fh.write("## Full table\n\n| claim | line | type | verified | evidence |\n|---|---|---|---|---|\n")
+        for claim, ln, typ, ver, ev in rows:
+            fh.write(f"| `{claim}` | {ln} | {typ} | {ver} | {ev} |\n")
+    print(f"reconcile-doc: read {doc} vs {proj} (both UNCHANGED).")
+    print(f"  {len(rows)} checkable: {len(ok)} verified, {len(miss)} mismatch → ruling, {len(unk)} unverifiable.")
+    print(f"  report -> {os.path.relpath(out, ROOT)}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

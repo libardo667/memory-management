@@ -1,0 +1,102 @@
+#!/usr/bin/env python3
+"""audit-brief — lint the standing brief: method rules / corrections / falsifiers ONLY.
+
+Within the numbered sections (## 1 .. ## N), flags:
+  - any bullet lacking a source citation (citation shape is per-project; see CITATION_REGEX)
+  - any bullet using verdict/finding language WITHOUT a source (an unsourced claim dressed as a
+    verdict). Sourced lines that merely *name* such words as a pitfall pass, listed as notes.
+
+The citation alphabet is configurable: CITATION_REGEX in the instance config.sh. This is the one
+place the auditor must not assume a software project — a legal/research/writing brief is sourced
+by PDFs, URLs, case numbers, exhibits, not just code paths.
+
+Exit nonzero on any unsourced bullet. Usage: tools/core/audit-brief [PATH_TO_BRIEF]
+"""
+import os
+import re
+import sys
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+ROOT = os.path.dirname(os.path.dirname(HERE))
+
+VERDICT = re.compile(
+    r"\b(proven|proves?|clearly|obviously|definitely|we found|breakthrough|"
+    r"undeniabl\w*|conclusively|established that|turns out)\b", re.I)
+
+# software fallback; overridden by CITATION_REGEX in config.sh
+DEFAULT_CITE = r"\[[^\]]+\]|\b[\w/.\-]+\.(?:md|py|txt|pdf|docx?|jsonl|sh|ya?ml|csv|ipynb|tex)\b|https?://\S+|§\s?\d+|\bp\.?\s?\d+"
+
+
+def load_cite_regex():
+    p = os.path.join(ROOT, "config.sh")
+    if os.path.isfile(p):
+        for ln in open(p, encoding="utf-8", errors="ignore"):
+            m = re.match(r"\s*CITATION_REGEX=(.*)", ln)
+            if m:
+                v = m.group(1).strip()
+                if len(v) >= 2 and v[0] in "\"'" and v[-1] == v[0]:
+                    v = v[1:-1]
+                if v:
+                    return v
+    return DEFAULT_CITE
+
+
+def main(argv):
+    path = argv[0] if argv else os.path.join(ROOT, "durable", "standing-brief.md")
+    try:
+        CITE = re.compile(load_cite_regex())
+    except re.error as e:
+        print(f"CITATION_REGEX in config.sh is not a valid regex: {e}", file=sys.stderr)
+        return 2
+    with open(path, encoding="utf-8", errors="ignore") as fh:
+        lines = fh.readlines()
+
+    # Assemble bullet blocks: a "- " line plus continuation lines (citations often wrap).
+    in_sections = False
+    bullets, cur = [], None
+    for i, raw in enumerate(lines, 1):
+        s = raw.rstrip("\n")
+        if re.match(r"^##\s+\d", s):
+            in_sections = True
+            if cur:
+                bullets.append(cur); cur = None
+            continue
+        if s.startswith("---") or s.startswith("*Maintenance") or re.match(r"^#{1,2}\s", s):
+            in_sections = False
+            if cur:
+                bullets.append(cur); cur = None
+        if not in_sections:
+            continue
+        if s.strip().startswith("- "):
+            if cur:
+                bullets.append(cur)
+            cur = [i, s]
+        elif s.strip() == "":
+            if cur:
+                bullets.append(cur); cur = None
+        elif cur:
+            cur[1] += " " + s.strip()
+    if cur:
+        bullets.append(cur)
+
+    fails, notes = [], []
+    for i, text in bullets:
+        has_cite = bool(CITE.search(text))
+        has_verdict = bool(VERDICT.search(text))
+        if not has_cite:
+            fails.append(f"{path}:{i}: bullet lacks a source citation -> {text.strip()[:80]}")
+        if has_verdict and not has_cite:
+            fails.append(f"{path}:{i}: verdict/finding language without a source -> {text.strip()[:80]}")
+        elif has_verdict and has_cite:
+            notes.append(f"{path}:{i}: names verdict-word (sourced; verify it's a pitfall, not an assertion) -> {text.strip()[:70]}")
+
+    for n in notes:
+        print(f"NOTE  {n}")
+    for f in fails:
+        print(f"FAIL  {f}")
+    print(f"\naudit-brief: {len(fails)} failure(s), {len(notes)} review-note(s)")
+    return 1 if fails else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

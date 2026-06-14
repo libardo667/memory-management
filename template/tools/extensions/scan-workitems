@@ -1,0 +1,117 @@
+#!/usr/bin/env python3
+"""scan-workitems — OPTIONAL extension. Mechanical evidence about work-items. Facts, not verdicts.
+
+WORKFLOW-general, NOT project-specific: it applies to ANY repo using the majors/minors work-item
+convention — whose universal home is `improvements/` (e.g. improvements/majors, improvements/minors,
+improvements/items). It is not WorldWeaver-specific. It lives in extensions/ (not core/) only because
+a repo that doesn't use that convention has nothing for it to scan — in which case it reports that
+and exits cleanly (no error). Set WORKITEM_DIRS in config.sh to match the repo's layout.
+
+Per item it records: bytes, mtime (recency), first `Status:` line, acceptance-checkbox counts,
+done_ratio, and a CONSERVATIVE proposed_lifecycle (active|dormant|done|unknown). NEVER 'superseded'
+— supersession needs a human-confirmed pointer this tool can't infer.
+
+PROJECT_ROOT + WORKITEM_DIRS come from config.sh. Usage: tools/extensions/scan-workitems [PROJECT_ROOT]
+"""
+import json
+import os
+import re
+import sys
+import time
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+ROOT = os.path.dirname(os.path.dirname(HERE))          # tools/extensions -> tools -> instance root
+OUT = os.path.join(ROOT, "indexes", "workitem-index.jsonl")
+
+STATUS_RE = re.compile(r"^\s*[-*]?\s*\*{0,2}status\*{0,2}\s*:\s*(.+)$", re.I)
+BOX_OPEN = re.compile(r"^\s*[-*]\s*\[ \]")
+BOX_DONE = re.compile(r"^\s*[-*]\s*\[[xX]\]")
+DATE_RE = re.compile(r"\b(20\d{2})-(\d{2})-\d{2}\b")
+NOW = time.time()
+DORMANT_DAYS = 45
+
+
+def load_config():
+    cfg = {}
+    p = os.path.join(ROOT, "config.sh")
+    if os.path.isfile(p):
+        for ln in open(p, encoding="utf-8", errors="ignore"):
+            m = re.match(r"\s*([A-Z_]+)=(.*)", ln)
+            if not m:
+                continue
+            v = m.group(2).strip()
+            if len(v) >= 2 and v[0] in "\"'" and v[-1] == v[0]:
+                v = v[1:-1]
+            cfg[m.group(1)] = v
+    return cfg
+
+
+def scan_file(path):
+    with open(path, encoding="utf-8", errors="ignore") as fh:
+        lines = fh.readlines()
+    status_text = None
+    at = ad = 0
+    dates = set()
+    for ln in lines:
+        if status_text is None:
+            m = STATUS_RE.match(ln)
+            if m:
+                status_text = m.group(1).strip()[:200]
+        if BOX_OPEN.match(ln):
+            at += 1
+        elif BOX_DONE.match(ln):
+            at += 1; ad += 1
+        for dm in DATE_RE.finditer(ln):
+            dates.add(dm.group(0))
+    st = os.stat(path)
+    age = (NOW - st.st_mtime) / 86400.0
+    dr = (ad / at) if at else None
+    if at and ad == at:
+        life = "done"
+    elif age > DORMANT_DAYS and (dr is None or dr < 1.0):
+        life = "dormant"
+    elif age <= DORMANT_DAYS:
+        life = "active"
+    else:
+        life = "unknown"
+    return {"status_text": status_text, "accept_total": at, "accept_done": ad,
+            "done_ratio": round(dr, 2) if dr is not None else None, "mtime": int(st.st_mtime),
+            "age_days": round(age, 1), "bytes": st.st_size,
+            "latest_date_in_body": max(dates) if dates else None, "proposed_lifecycle": life}
+
+
+def main(argv):
+    cfg = load_config()
+    proj = argv[0] if argv else cfg.get("PROJECT_ROOT", "")
+    # comma-sep relative dirs to scan; default to the common "improvements/majors,improvements/minors"
+    globs = [g.strip() for g in cfg.get("WORKITEM_DIRS", "improvements/majors,improvements/minors").split(",") if g.strip()]
+    if not proj or not os.path.isdir(proj):
+        print(f"PROJECT_ROOT not set/found ({proj!r}); this extension needs a project tree. Nothing to scan.")
+        return 0
+    dirs = [os.path.join(proj, g) for g in globs if os.path.isdir(os.path.join(proj, g))]
+    if not dirs:
+        print(f"No work-item dirs found under {proj} (looked for: {', '.join(globs)}). "
+              f"This project may not use the checkbox-work-item layout — that's fine.")
+        return 0
+    rows = []
+    for d in dirs:
+        kind = os.path.basename(d).rstrip("s") or "item"
+        for dp, _, files in os.walk(d):
+            for f in sorted(files):
+                if not f.endswith(".md") or f.endswith("SCHEMA.md"):
+                    continue
+                p = os.path.join(dp, f)
+                rec = {"path": p, "kind": kind, "name": f[:-3]}
+                rec.update(scan_file(p))
+                rows.append(rec)
+    with open(OUT, "w") as fh:
+        for r in rows:
+            fh.write(json.dumps(r, ensure_ascii=False) + "\n")
+    c = lambda k: sum(1 for r in rows if r["proposed_lifecycle"] == k)
+    print(f"wrote {len(rows)} work-items -> {os.path.relpath(OUT, ROOT)}")
+    print(f"  active={c('active')}  dormant(suspect)={c('dormant')}  done={c('done')}  unknown={c('unknown')}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -1,0 +1,99 @@
+#!/usr/bin/env python3
+"""build-index — regenerate indexes/memory-index.jsonl (PROVENANCE ONLY).
+
+One record per memory file under <MEMORY_DIR>, scanned RECURSIVELY across all buckets. NO
+summaries (a summary in the index becomes a new contaminated master-memory). short_title is the
+file's own name-slug (frontmatter `name:`, else filename), title_only — it paraphrases nothing.
+classification is read from each file's OWN frontmatter, falling back to
+indexes/proposed-classifications.psv by basename, else UNCLASSIFIED.
+
+Usage: tools/core/build-index [MEMORY_DIR]   (default: <instance>/memory — the migrated buckets)
+"""
+import hashlib
+import json
+import os
+import sys
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+ROOT = os.path.dirname(os.path.dirname(HERE))          # tools/core -> tools -> instance root
+PSV = os.path.join(ROOT, "indexes", "proposed-classifications.psv")
+OUT = os.path.join(ROOT, "indexes", "memory-index.jsonl")
+DEFAULT_MEM = os.path.join(ROOT, "memory")
+
+
+def load_psv():
+    cls = {}
+    if not os.path.isfile(PSV):
+        return cls
+    with open(PSV) as fh:
+        for line in fh:
+            line = line.rstrip("\n")
+            if not line or line.startswith("#"):
+                continue
+            parts = line.split("|")
+            if len(parts) >= 8:
+                cls[parts[0]] = {"classification": parts[1], "short_title": parts[7]}
+    return cls
+
+
+def frontmatter(path):
+    try:
+        with open(path, encoding="utf-8", errors="ignore") as fh:
+            text = fh.read()
+    except OSError:
+        return {}
+    if not text.startswith("---"):
+        return {}
+    end = text.find("\n---", 3)
+    block = text[3:end] if end != -1 else text[3:]
+    fm = {}
+    for ln in block.splitlines():
+        s = ln.strip()
+        for key in ("classification", "name", "originSessionId"):
+            if s.startswith(key + ":"):
+                fm[key] = (s.split(":", 1)[1].strip().strip('"').strip("'")) or None
+    return fm
+
+
+def main(argv):
+    mem = argv[0] if argv else DEFAULT_MEM
+    if not os.path.isdir(mem):
+        print(f"memory dir not found: {mem}", file=sys.stderr)
+        return 2
+    psv = load_psv()
+    rows = []
+    for dp, _, files in os.walk(mem):
+        for fn in sorted(files):
+            if not fn.endswith(".md"):
+                continue
+            p = os.path.join(dp, fn)
+            with open(p, "rb") as fh:
+                data = fh.read()
+            st = os.stat(p)
+            fm = frontmatter(p)
+            pv = psv.get(fn, {})
+            rows.append({
+                "path": os.path.relpath(p, ROOT),
+                "bytes": st.st_size,
+                "mtime": int(st.st_mtime),
+                "origin_session": fm.get("originSessionId"),
+                "sha256": hashlib.sha256(data).hexdigest(),
+                "classification": fm.get("classification") or pv.get("classification") or "UNCLASSIFIED",
+                "short_title": fm.get("name") or pv.get("short_title") or fn[:-3],
+                "title_only": True,
+            })
+    rows.sort(key=lambda r: r["path"])
+    with open(OUT, "w") as fh:
+        for r in rows:
+            fh.write(json.dumps(r, ensure_ascii=False) + "\n")
+    print(f"wrote {len(rows)} records -> {os.path.relpath(OUT, ROOT)}")
+    un = [r["path"] for r in rows if r["classification"] == "UNCLASSIFIED"]
+    if un:
+        print(f"WARNING: {len(un)} unclassified (add to PSV or frontmatter):", file=sys.stderr)
+        for u in un:
+            print(f"  {u}", file=sys.stderr)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

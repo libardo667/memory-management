@@ -1,0 +1,107 @@
+#!/usr/bin/env python3
+"""audit-doc — audit a LIVE orientation doc (CLAUDE.md / README / a ledger) that a fresh agent
+reads on entry and trusts as current truth. The established-repo analog of audit-brief.
+
+Unlike the standing brief (methods-only, retired-and-pointed-at), an on-entry doc is allowed to do
+real ORIENTATION work — so this does NOT demand every line be a sourced method. It sorts each line:
+
+  KEEP · fact/method      — a checkable fact or a rule
+  KEEP · orientation      — navigational/structural ("lives in src/…", "run X", layout) — legit here
+  FLAG · verdict/narrative — quality/completeness/certainty claims read as current truth but unsourced
+                            → a human must SOURCE it or DEMOTE it (soften / move to history)
+
+It NEVER edits the doc. Output is a DECISIONS-NEEDED report (written to indexes/, plus a summary).
+Staleness is NOT inferred from age or tone — only flagged where language asserts more than it cites.
+
+Usage: tools/core/audit-doc [DOC_PATH]   (default: AUTOLOAD_SURFACE from config.sh)
+"""
+import os
+import re
+import sys
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+ROOT = os.path.dirname(os.path.dirname(HERE))
+
+# certainty / quality / completeness language that reads as established truth without evidence
+VERDICT = re.compile(
+    r"\b(proven|proves?|clearly|obviously|definitely|undeniabl\w*|conclusively|"
+    r"best|optimal|robust|seamless|effortless|simply|easily|automatically|fully|"
+    r"comprehensive|powerful|production-ready|state-of-the-art|cutting-edge|"
+    r"just works|we found|breakthrough|guarantees?|ensures?|always|never|"
+    r"complete(?:ly)?|done|finished|now (?:works|supports|handles))\b", re.I)
+# orientation cues: paths, commands, structural/navigational language
+ORIENT = re.compile(
+    r"`[^`]*[/.][^`]*`|/[\w./-]+|\b[\w/.-]+\.(?:py|js|ts|mjs|md|sh|json|ya?ml|toml|html|css)\b|"
+    r"\b(?:run|see|located|lives? in|under|directory|folder|module|located at|path)\b|"
+    r"^\s*[│├└]|→", re.I)
+CITE = re.compile(r"\[[^\]]+\]|https?://\S+|§\s?\d+|\bp\.?\s?\d+")
+
+
+def main(argv):
+    doc = argv[0] if argv else _cfg_autoload()
+    if not doc or not os.path.isfile(doc):
+        print(f"doc not found ({doc!r}); pass a path or set AUTOLOAD_SURFACE in config.sh.", file=sys.stderr)
+        return 2
+    with open(doc, encoding="utf-8", errors="ignore") as fh:
+        lines = fh.readlines()
+
+    section = "(preamble)"
+    rows = []  # (lineno, section, klass, why, text)
+    for i, raw in enumerate(lines, 1):
+        s = raw.rstrip("\n")
+        if re.match(r"^#{1,6}\s", s):
+            section = s.lstrip("# ").strip()
+            continue
+        if not s.strip() or s.strip().startswith(("```", "<!--", "|--", "---")):
+            continue
+        has_verdict = bool(VERDICT.search(s))
+        has_orient = bool(ORIENT.search(s))
+        has_cite = bool(CITE.search(s))
+        if has_verdict and not has_cite:
+            rows.append((i, section, "FLAG", "verdict/narrative — source or demote", s.strip()))
+        elif has_orient:
+            rows.append((i, section, "KEEP-orient", "orientation", s.strip()))
+        else:
+            rows.append((i, section, "KEEP-fact", "fact/method", s.strip()))
+
+    flags = [r for r in rows if r[2] == "FLAG"]
+    out = os.path.join(ROOT, "indexes", f"audit-doc--{os.path.basename(doc)}.md")
+    os.makedirs(os.path.dirname(out), exist_ok=True)
+    with open(out, "w", encoding="utf-8") as fh:
+        fh.write(f"# audit-doc — DECISIONS NEEDED for `{doc}`\n\n")
+        fh.write("This tool READ the doc and changed nothing. Orientation lines are legitimate for an\n"
+                 "on-entry doc; the FLAGS below are quality/certainty claims that read as current truth\n"
+                 "without a citation. For each flag a human rules: **source it**, **demote it** (soften /\n"
+                 "move to history), or mark it fine. Staleness is judged by a doc↔code mismatch "
+                 "(`reconcile-doc`), never by tone.\n\n")
+        fh.write(f"**Tally:** {sum(1 for r in rows if r[2]=='KEEP-fact')} fact/method · "
+                 f"{sum(1 for r in rows if r[2]=='KEEP-orient')} orientation · **{len(flags)} flagged**\n\n")
+        fh.write("## Flags (a human must rule on each)\n\n")
+        if not flags:
+            fh.write("_None — no unsourced verdict/narrative language found._\n")
+        else:
+            cur = None
+            for ln, sec, _, why, txt in flags:
+                if sec != cur:
+                    fh.write(f"\n### {sec}\n"); cur = sec
+                fh.write(f"- L{ln}: {txt[:160]}\n")
+    print(f"audit-doc: read {doc} (UNCHANGED). {len(flags)} flag(s) for human ruling.")
+    print(f"  report -> {os.path.relpath(out, ROOT)}")
+    return 0
+
+
+def _cfg_autoload():
+    p = os.path.join(ROOT, "config.sh")
+    if os.path.isfile(p):
+        for ln in open(p, encoding="utf-8", errors="ignore"):
+            m = re.match(r"\s*AUTOLOAD_SURFACE=(.*)", ln)
+            if m:
+                v = m.group(1).strip()
+                if len(v) >= 2 and v[0] in "\"'" and v[-1] == v[0]:
+                    v = v[1:-1]
+                return v
+    return ""
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

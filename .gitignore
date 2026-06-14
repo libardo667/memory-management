@@ -1,0 +1,5 @@
+# Python bytecode cache from the per-instance tools/ — regenerated, not source.
+__pycache__/
+*.pyc
+*.pyo
+.DS_Store

@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+# init-workspace — stand up a new cognition instance from the shared template/.
+#
+# Usage:
+#   ./init-workspace <project-name> <memory-dir> [project-root] [autoload-surface]
+#
+#   <project-name>     short slug, e.g. "worldweaver"  (becomes instances/<slug>/)
+#   <memory-dir>       the host's marinated memory dir to triage
+#                        (e.g. ~/.claude/projects/<host-slug>/memory)
+#   [project-root]     the codebase/corpus for OPTIONAL extension tools ("" / omit if none)
+#   [autoload-surface] the ONE file the host auto-loads; default: <memory-dir>/MEMORY.md
+#
+# Copies template/ -> instances/<slug>/ and writes its config.sh. Refuses to overwrite an
+# existing instance. Nothing destructive to the host; the instance is self-contained.
+set -euo pipefail
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+TEMPLATE="$HERE/template"
+NAME="${1:-}"; MEMDIR="${2:-}"; PROJROOT="${3:-}"; AUTOLOAD="${4:-}"; MODE="${5:-retire}"
+
+die(){ echo "error: $*" >&2; exit 1; }
+[[ -n "$NAME" && -n "$MEMDIR" ]] || die "usage: ./init-workspace <project-name> <memory-dir|-> [project-root] [autoload-surface] [autoload-mode: retire|audit]"
+[[ -d "$TEMPLATE" ]] || die "template/ not found next to init-workspace"
+DEST="$HERE/instances/$NAME"
+[[ -e "$DEST" ]] && die "instance already exists: instances/$NAME (refusing to overwrite)"
+# established repo with no agent-memory pile: pass "-" for <memory-dir>
+[[ "$MEMDIR" == "-" ]] && MEMDIR=""
+[[ -z "$AUTOLOAD" && -n "$MEMDIR" ]] && AUTOLOAD="$MEMDIR/MEMORY.md"
+
+[[ -n "$MEMDIR" && ! -d "$MEMDIR" ]] && echo "note: memory-dir '$MEMDIR' does not exist yet — fix it in config.sh before move-plan."
+[[ -z "$MEMDIR" ]] && echo "note: no memory pile (established-repo mode) — triage tools idle; use audit-doc / reconcile-doc."
+
+mkdir -p "$HERE/instances"
+cp -R "$TEMPLATE" "$DEST"
+find "$DEST/tools" -type f -exec chmod +x {} \;
+
+# pull the template's default CITATION_REGEX so each instance starts from the same shape
+CITE_DEFAULT="$(grep -m1 '^CITATION_REGEX=' "$TEMPLATE/config.sh" | cut -d= -f2-)"
+
+cat > "$DEST/config.sh" <<EOF
+#!/usr/bin/env bash
+# ── ${NAME} cognition instance — config (written by init-workspace $(date +%Y-%m-%d)) ──
+# Keep each value on ONE quoted line, no \$VAR interpolation (python parser reads it literally).
+
+PROJECT_NAME="${NAME}"
+PROJECT_ROOT="${PROJROOT}"
+MEMORY_DIR="${MEMDIR}"
+AUTOLOAD_SURFACE="${AUTOLOAD}"
+AUTOLOAD_MODE="${MODE}"
+# work-item dirs for the optional scan-workitems extension (relative to PROJECT_ROOT).
+# improvements/ is the universal home of majors & minors across these projects:
+WORKITEM_DIRS="improvements/majors,improvements/minors,improvements/items"
+# audit-brief: what a valid source citation looks like in this project (python regex):
+CITATION_REGEX=${CITE_DEFAULT}
+EOF
+chmod +x "$DEST/config.sh"
+
+# seed the brief's project name + a fresh last_reviewed
+TODAY="$(date +%Y-%m-%d)"
+sed -i "s/{{PROJECT_NAME}}/${NAME}/g; s/REPLACE_ON_FIRST_EDIT/${TODAY}/" "$DEST/durable/standing-brief.md" 2>/dev/null || true
+sed -i "s/{{PROJECT_NAME}}/${NAME}/g" "$DEST/WALKTHROUGH.md" 2>/dev/null || true
+
+echo "✅ created instances/$NAME"
+echo
+echo "config:"
+echo "  PROJECT_ROOT     = ${PROJROOT:-<none>}"
+echo "  MEMORY_DIR       = $MEMDIR"
+echo "  AUTOLOAD_SURFACE = $AUTOLOAD"
+echo
+echo "next:"
+echo "  1. open instances/$NAME/durable/standing-brief.md — it's an empty skeleton; grow it as corrections land"
+echo "  2. triage the pile:  cd instances/$NAME && python3 tools/core/build-index"
+echo "  3. classify + move (dry-run first):  tools/core/apply-classifications  then  bash tools/core/move-plan.sh"
+echo "  4. verify:  python3 tools/core/lint-memory  &&  python3 tools/core/audit-brief"
+echo
+echo "⚠️  confirm AUTOLOAD_SURFACE is really what your host auto-loads — move-plan verifies it exists,"
+echo "    but only YOU know if it's the right file. A wrong one silently defeats the whole system."

@@ -1,0 +1,105 @@
+#!/usr/bin/env python3
+"""tag-memory — interactively classify memory files that lack a (fresh) classification block.
+
+For each *.md under the target dir with no `classification:` key, it shows the file and asks
+the stranger-derive question, then captures the schema and writes the block into the file's
+frontmatter. Idempotent: files already carrying a classification are skipped unless --restale.
+
+The human-in-the-loop tagger for NEW memories going forward. Never used to triage from inside the
+marinated session — run it as the structurally-separated auditor.
+
+Usage: tools/core/tag-memory [--restale] [DIR]   (DIR default: <instance>/memory)
+"""
+import datetime
+import os
+import sys
+
+VALID = ["raw", "derived-cited", "interpreted", "procedural", "archive"]
+TODAY = datetime.date.today().isoformat()
+STRANGER = ("STRANGER-DERIVE TEST: Could a different reviewer, with no prior context, derive\n"
+            "this statement from the RAW EVIDENCE alone?\n"
+            "  yes, it IS the raw            -> raw\n"
+            "  yes, with a citable source    -> derived-cited\n"
+            "  no, it's synthesis/opinion    -> interpreted\n"
+            "  it's a method/operational rule-> procedural\n"
+            "  believed-then-superseded      -> archive")
+
+
+def has_classification(text):
+    if not text.startswith("---"):
+        return False
+    end = text.find("\n---", 3)
+    if end == -1:
+        return False
+    return any(ln.strip().startswith("classification:") for ln in text[3:end].splitlines())
+
+
+def ask(prompt, default=""):
+    try:
+        v = input(prompt).strip()
+    except EOFError:
+        v = ""
+    return v or default
+
+
+def write_block(path, text, cls, sources, supersedes):
+    block = [f"classification: {cls}", f"source_paths: [{sources}]"]
+    if cls == "archive":
+        block.append(f"supersedes: [{supersedes}]")
+    block += ["autoload: false", f"last_reviewed: {TODAY}"]
+    if text.startswith("---"):
+        end = text.find("\n---", 3)
+        head = [l for l in text[3:end].splitlines() if l.strip()]
+        new = "---\n" + "\n".join(head + block) + "\n---" + text[end + 4:]
+    else:
+        new = "---\n" + "\n".join(block) + "\n---\n\n" + text
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(new)
+
+
+def main(argv):
+    restale = "--restale" in argv
+    argv = [a for a in argv if a != "--restale"]
+    root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
+    target = argv[0] if argv else os.path.join(root, "memory")
+    files = []
+    for dp, _, fs in os.walk(target):
+        for f in fs:
+            if f.endswith(".md"):
+                files.append(os.path.join(dp, f))
+
+    done = 0
+    for path in sorted(files):
+        with open(path, encoding="utf-8", errors="ignore") as fh:
+            text = fh.read()
+        if has_classification(text) and not restale:
+            continue
+        print("\n" + "=" * 72)
+        print(path)
+        print("-" * 72)
+        print(text[:1200])
+        print("-" * 72)
+        print(STRANGER)
+        cls = ask(f"classification {VALID}: ")
+        while cls not in VALID:
+            if cls == "":
+                print("  (skipped)"); break
+            cls = ask(f"  must be one of {VALID} (blank=skip): ")
+        if cls not in VALID:
+            continue
+        sources = ""
+        if cls in ("raw", "derived-cited"):
+            while not sources:
+                sources = ask("source_paths (comma-sep, REQUIRED): ")
+        else:
+            sources = ask("source_paths (comma-sep, optional): ")
+        supersedes = ask("supersedes (REQUIRED for archive): ") if cls == "archive" else ""
+        write_block(path, text, cls, sources, supersedes)
+        done += 1
+        print(f"  tagged -> {cls}")
+    print(f"\ntag-memory: tagged {done} file(s).")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

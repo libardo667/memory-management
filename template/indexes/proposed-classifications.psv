@@ -1,0 +1,8 @@
+# PROPOSED classifications — single source of truth for build-index, apply-classifications, move-plan.
+# Pipe-delimited. One row per memory file in the marinated pile. Fill this during triage.
+# classification ∈ raw|derived-cited|interpreted|procedural|archive   (archive routes to history/)
+#   plus the special row classification RETIRE for the old auto-load index (handled via config now).
+# flags: USER-PRIVATE=keep out of the tree; EDGE=spot-check; NEEDS-ARTIFACT=can't verify; etc.
+# source_paths: required for raw & derived-cited. supersedes: required for archive. '-' = none.
+#
+# file|classification|bucket|autoload|flags|source_paths|supersedes|short_title
